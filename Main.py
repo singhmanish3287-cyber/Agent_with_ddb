@@ -1,82 +1,77 @@
 import os
-import gradio as gr
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_chroma import Chroma 
-from langchain_community.document_loaders import DirectoryLoader, TextLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.tools import Tool
-from langchain_classic.chains import RetrievalQA
-from langchain_classic.indexes import index, SQLRecordManager
-from langchain_classic.agents import AgentExecutor, create_openai_tools_agent
+import datetime 
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_chroma import Chroma
+from langchain_core.messages import HumanMessage
+from langchain.agents import create_agent 
+from langchain_core.tools.retriever import create_retriever_tool
 
-# 1. SETUP
-os.environ["API_KEY"] = "Your API key here"
-persist_directory = 'db/barbershop_db'
-llm = ChatOpenAI(model_name="gpt-5-nano", temperature=0)
+# Your custom tool
+from database_tools import book_appointment_prod
+
+# 1. API KEY SETUP
+os.environ["OPENAI_API_KEY"] = "Your api key here" 
+
+# 2. DYNAMIC DATE AWARENESS
+# This gives the AI the exact calendar context it needs to calculate 'Wednesday'
+today = datetime.datetime.now().strftime("%A, %B %d, %Y")
+
+# 3. SETUP KNOWLEDGE (RAG)
 embeddings = OpenAIEmbeddings()
+vectorstore = Chroma(persist_directory="db/barbershop_db", embedding_function=embeddings)
+retriever = vectorstore.as_retriever()
 
-# 2. THE BRAIN: Sync your menu
-db = Chroma(persist_directory=persist_directory, embedding_function=embeddings)
-namespace = f"chroma/{persist_directory}"
-record_manager = SQLRecordManager(namespace, db_url=f"sqlite:///{persist_directory}/record_manager.db")
-record_manager.create_schema()
-
-if not os.path.exists('./data'): os.makedirs('./data')
-loader = DirectoryLoader('./data', glob="./*.md", loader_cls=TextLoader)
-docs = loader.load()
-text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
-chunks = text_splitter.split_documents(docs)
-index(chunks, record_manager, db, cleanup="full", source_id_key="source")
-
-# 3. THE TOOLS
-qa_chain = RetrievalQA.from_chain_type(llm=llm, chain_type="stuff", retriever=db.as_retriever())
-
-def book_appointment_mock(details):
-    return f"I've successfully booked your {details}. We look forward to seeing you!"
-
-tools = [
-    Tool(name="search_menu", func=qa_chain.invoke, description="Use this to check prices and services."),
-    Tool(name="book_appointment", func=book_appointment_mock, description="Use this to confirm a booking once time and service are known.")
-]
-
-# 4. THE AGENT
-prompt = ChatPromptTemplate.from_messages([
-    ("system", "You are the Hammer & Nails Receptionist. Use the search_menu tool to find prices. Use book_appointment to finalize bookings. Be professional and remember previous context."),
-    MessagesPlaceholder(variable_name="chat_history"),
-    ("human", "{input}"),
-    MessagesPlaceholder(variable_name="agent_scratchpad"),
-])
-
-agent = create_openai_tools_agent(llm, tools, prompt)
-agent_executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
-
-# 5. THE INTERFACE: Compatible with both Gradio 4 and 5
-def chat_fn(message, history):
-    langchain_history = []
-    
-    for turn in history:
-        # Check if the history is in the old [user, ai] format or new dictionary format
-        if isinstance(turn, dict):
-            content = turn.get("content", "")
-            if turn.get("role") == "user":
-                langchain_history.append(HumanMessage(content=content))
-            else:
-                langchain_history.append(AIMessage(content=content))
-        elif isinstance(turn, (list, tuple)):
-            user_msg, ai_msg = turn
-            langchain_history.append(HumanMessage(content=user_msg))
-            langchain_history.append(AIMessage(content=ai_msg))
-    
-    response = agent_executor.invoke({"input": message, "chat_history": langchain_history})
-    return response["output"]
-
-app = gr.ChatInterface(
-    fn=chat_fn, 
-    title="💈 Hammer & Nails Agent",
-    description="Ask about our services or book an appointment!"
+retriever_tool = create_retriever_tool(
+    retriever,
+    "search_barbershop_info",
+    "Finds details about prices and services."
 )
 
+# 4. SETUP TOOLS & MODEL
+tools = [retriever_tool, book_appointment_prod]
+llm = ChatOpenAI(model="gpt-4o", temperature=0)
+
+# 5. INITIALIZE PRODUCTION AGENT
+# We use f""" to allow multi-line instructions and variable injection
+app = create_agent(
+    model=llm,
+    tools=tools,
+    system_prompt=f"""You are a professional barbershop receptionist. 
+TODAY'S DATE IS: {today}. 
+
+STRICT RULES:
+1. When a user mentions a day (like 'Wednesday'), calculate the EXACT date based on today being {today}.
+2. Use 'search_barbershop_info' to check prices and service details BEFORE booking.
+3. NEVER book an appointment until you have confirmed:
+   - The EXACT Service requested (e.g., Haircut, Fade, Beard Trim).
+   - The Customer's Name.
+   - The Specific Barber (or 'any available').
+   - The Specific Time.
+4. Use 'book_appointment_prod' only after all the above are confirmed."""
+)
+
+# 6. TEST LOOP
 if __name__ == "__main__":
-    app.launch()
+    print(f"\n--- 💈 Barbershop AI Online (Today: {today}) 💈 ---")
+    print("Type 'exit' to quit.\n")
+    
+    messages = []
+    
+    while True:
+        user_input = input("Customer: ")
+        if user_input.lower() in ['exit', 'quit']: break
+        
+        messages.append(HumanMessage(content=user_input))
+        
+        try:
+            # The agent (CompiledStateGraph) processes the message list
+            result = app.invoke({"messages": messages})
+            
+            ai_response = result["messages"][-1].content
+            print(f"\nAI: {ai_response}\n")
+            
+            # Carry over the message history to keep the conversation flowing
+            messages = result["messages"]
+            
+        except Exception as e:
+            print(f"❌ Error: {e}")

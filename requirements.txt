@@ -1,9 +1,22 @@
+# --- Core AI ---
 langchain
 langchain-openai
 langchain-community
-langchain-text-splitters
 langchain-classic
+
+
+# --- AWS & Database ---
+boto3
 chromadb
-gradio
-pypdf
 tiktoken
+
+# --- Server & API ---
+fastapi
+uvicorn
+
+# --- Document Handling (RAG) ---
+pypdf
+langchain-text-splitters
+
+# ---Local laptop UI for testing ---
+gradio
